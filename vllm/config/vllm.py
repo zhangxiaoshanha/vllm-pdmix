@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import torch
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, model_validator
 
 import vllm.envs as envs
 from vllm.logger import enable_trace_function_call, init_logger
@@ -44,7 +44,12 @@ from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
 from .kernel import KernelConfig
 from .kv_events import KVEventsConfig
-from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
+from .kv_transfer import (
+    KVCacheAccess,
+    KVTransferConfig,
+    dsv41_encoder_only_boundary_layer,
+    hisparse_host_pool_gib,
+)
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
@@ -646,6 +651,20 @@ class VllmConfig:
         )
         worker_times = self.device_config.device_type == "cuda"
         return frontend_logs and worker_returns_records and worker_times
+
+    @property
+    def uses_dsv41_encoder_only_handoff(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(kv_config and kv_config.dsv41_encoder_only_prefill)
+
+    @property
+    def is_dsv41_encoder_only_prefill(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(
+            kv_config
+            and kv_config.dsv41_encoder_only_prefill
+            and kv_config.kv_role == "kv_producer"
+        )
 
     @property
     def max_concurrent_batches(self) -> int:
@@ -2173,6 +2192,7 @@ class VllmConfig:
                 "Modify KVEventsConfig.enable_kv_cache_events "
                 "to True to enable."
             )
+        self._sync_dsv41_mooncake_v2_config()
         current_platform.check_and_update_config(self)
 
         # After the platform hook, which has the last word on async scheduling.
@@ -2349,6 +2369,7 @@ class VllmConfig:
                 "kv_transfer_config that produces KV (kv_producer or kv_both)."
             )
         self._verify_aux_output_compatibility()
+        self._verify_dsv41_encoder_only_handoff()
 
         # Hybrid KV cache manager (HMA) runtime rules:
         # - Explicit enable (--enable-hybrid-kv-cache-manager): error if runtime
@@ -3192,6 +3213,107 @@ class VllmConfig:
                 "An EC producer-only instance requires a multimodal model."
             )
         mm_config.mm_encoder_only = True
+
+    def _sync_dsv41_mooncake_v2_config(self) -> None:
+        """Share one cache-only setting with the Ascend platform before setup."""
+        transfer = self.kv_transfer_config
+        if transfer is None or transfer.kv_connector != "MooncakeConnectorV2":
+            return
+        key = "dsv41_encoder_only_prefill"
+        if not isinstance(self.additional_config, dict):
+            if transfer.dsv41_encoder_only_prefill:
+                raise ValueError(
+                    "MooncakeConnectorV2 requires a dict additional_config."
+                )
+            return
+        if key in self.additional_config:
+            enabled = TypeAdapter(bool).validate_python(self.additional_config[key])
+            if transfer.dsv41_encoder_only_prefill and not enabled:
+                raise ValueError(f"Conflicting {key} settings for MooncakeConnectorV2.")
+            transfer.dsv41_encoder_only_prefill = enabled
+        elif transfer.dsv41_encoder_only_prefill:
+            self.additional_config = {**self.additional_config, key: True}
+
+    def _verify_dsv41_encoder_only_handoff(self) -> None:
+        """Fail closed outside RFC #57738's initial validation boundary."""
+        if not self.uses_dsv41_encoder_only_handoff:
+            return
+
+        kv_config = self.kv_transfer_config
+        model_config = self.model_config
+        assert kv_config is not None
+        if kv_config.kv_connector not in ("MooncakeConnector", "MooncakeConnectorV2"):
+            raise ValueError(
+                "dsv41_encoder_only_prefill currently supports direct "
+                "MooncakeConnector or MooncakeConnectorV2 P/D transfer only."
+            )
+        if kv_config.kv_role not in ("kv_producer", "kv_consumer"):
+            raise ValueError(
+                "dsv41_encoder_only_prefill requires a dedicated kv_producer or "
+                "kv_consumer instance."
+            )
+        if (
+            model_config is None
+            or model_config.architecture != "DeepseekV41ForCausalLM"
+        ):
+            raise ValueError(
+                "dsv41_encoder_only_prefill currently supports "
+                "DeepseekV41ForCausalLM only."
+            )
+        if self.parallel_config.pipeline_parallel_size != 1:
+            raise ValueError("dsv41_encoder_only_prefill requires PP=1.")
+        if self.parallel_config.prefill_context_parallel_size != 1:
+            raise ValueError(
+                "dsv41_encoder_only_prefill does not support prefill context "
+                "parallelism."
+            )
+        if self.parallel_config.use_ubatching:
+            raise ValueError(
+                "dsv41_encoder_only_prefill does not support DBO or microbatching."
+            )
+        if (
+            kv_config.kv_role == "kv_producer"
+            and self.scheduler_config.async_scheduling
+        ):
+            raise ValueError(
+                "The dsv41_encoder_only_prefill producer requires "
+                "--no-async-scheduling while cache-only completion does not "
+                "consume output placeholders."
+            )
+        if not self.cache_config.swa_bounded_replay:
+            raise ValueError("dsv41_encoder_only_prefill requires SWA bounded replay.")
+        target_window = getattr(model_config.hf_text_config, "sliding_window", None)
+        if target_window != 128:
+            raise ValueError(
+                "dsv41_encoder_only_prefill currently requires the validated "
+                "128-token target window."
+            )
+        dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
+        if kv_config.kv_role == "kv_producer" and self.speculative_config is not None:
+            raise ValueError(
+                "The dsv41_encoder_only_prefill producer must not configure a "
+                "speculator; DSpark is initialized on the consumer."
+            )
+        if (
+            kv_config.kv_role == "kv_consumer"
+            and self.speculative_config is not None
+            and not self.speculative_config.use_dspark()
+        ):
+            raise ValueError(
+                "dsv41_encoder_only_prefill only supports DSpark speculative "
+                "decoding on the consumer."
+            )
+        if kv_config.kv_role == "kv_consumer" and self.speculative_config is not None:
+            draft_window = getattr(
+                self.speculative_config.draft_model_config.hf_config,
+                "sliding_window",
+                None,
+            )
+            if draft_window is None or draft_window > target_window:
+                raise ValueError(
+                    "The DSpark window must be known and no wider than the "
+                    "128-token replay window."
+                )
 
     def _resolve_mm_processor_device(self) -> None:
         """Settle `--mm-processor-device=auto` now that the EC role is known.

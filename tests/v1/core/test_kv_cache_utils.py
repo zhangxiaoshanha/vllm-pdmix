@@ -495,6 +495,70 @@ def test_kv_cache_config_selects_prefix_cacheable_groups():
     assert config.prefix_cacheable_groups == (full_group,)
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mooncake_v2", [False, True])
+def test_dsv41_encoder_only_profile_transfers_global_groups_only(mooncake_v2):
+    attention = "self_attn" if mooncake_v2 else "attn"
+    main = f"{attention}.long_kv_cache" if mooncake_v2 else attention
+    global_group = new_kv_cache_group(
+        [
+            f"language_model.model.layers.2.{main}",
+            f"language_model.model.layers.2.{attention}.indexer.k_cache",
+            f"language_model.model.layers.20.{main}",
+            f"language_model.model.layers.20.{attention}.indexer.k_cache",
+        ],
+        new_kv_cache_spec(),
+    )
+    swa_group = new_kv_cache_group(
+        ["swa"],
+        sliding_window_layer(
+            new_kv_cache_spec(),
+            sliding_window=128,
+            bounded_replay=True,
+        ),
+    )
+    continuation_group = new_kv_cache_group(
+        ["compressor_state"], CircularBufferManager.layer_config(new_kv_cache_spec())
+    )
+    draft_group = new_kv_cache_group(
+        ["language_model.speculator.layers.0.attn"], new_kv_cache_spec()
+    )
+    groups = [global_group, swa_group, continuation_group, draft_group]
+
+    kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
+        groups, (2, 20), (2, 20), mooncake_v2=mooncake_v2
+    )
+
+    assert [group.enable_kv_transfer for group in groups] == [
+        True,
+        False,
+        False,
+        False,
+    ]
+
+
+@pytest.mark.skip_global_cleanup
+def test_dsv41_encoder_only_profile_rejects_missing_or_mixed_global_state():
+    global_name = "model.layers.20.attn"
+    index_name = "model.layers.20.attn.indexer.k_cache"
+    with pytest.raises(ValueError, match="missing required global cache groups"):
+        kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
+            [new_kv_cache_group([global_name], new_kv_cache_spec())], (20,), (20,)
+        )
+
+    with pytest.raises(ValueError, match="do not mix with local state"):
+        kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
+            [
+                new_kv_cache_group(
+                    [global_name, index_name, "draft.layers.0.attn"],
+                    new_kv_cache_spec(),
+                )
+            ],
+            (20,),
+            (20,),
+        )
+
+
 def test_kv_cache_blocks_selects_requested_groups():
     blocks = KVCacheBlocks(
         (

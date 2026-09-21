@@ -6,7 +6,7 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -39,7 +39,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np
+from vllm.v1.worker.gpu.async_utils import AsyncCacheOnlyOutput, async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
@@ -290,6 +290,45 @@ def test_dummy_run_requests_fit_in_budget(
     runner._dummy_run(max_num_tokens)
 
     assert scheduled == [expected]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_cache_only_runner_waits_for_kv_writes_before_output(monkeypatch):
+    event = MagicMock()
+    main_stream = object()
+    monkeypatch.setattr(torch, "Event", MagicMock(return_value=event))
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    input_batch = SimpleNamespace(
+        req_ids=["req"], idx_mapping=torch.tensor([0], dtype=torch.int32)
+    )
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=input_batch,
+        attn_metadata=None,
+        slot_mappings_by_layer=None,
+        hidden_states=torch.ones(1, 1),
+        aux_hidden_states=None,
+        dp_sync_state=None,
+        finished_req_ids=set(),
+        ec_connector_output=None,
+        num_spec_tokens_to_schedule=0,
+        cudagraph_stats=None,
+    )
+    runner.is_last_pp_rank = True
+    runner.is_dsv41_encoder_only_prefill = True
+    monkeypatch.setattr(runner, "postprocess_num_computed_tokens", MagicMock())
+    runner.model_state = SimpleNamespace(postprocess_state=MagicMock())
+    runner.kv_connector = SimpleNamespace(post_forward=MagicMock(return_value=None))
+    runner.main_stream = main_stream
+    runner.eplb = SimpleNamespace(step=MagicMock())
+
+    output = runner.sample_tokens(None)
+
+    assert isinstance(output, AsyncCacheOnlyOutput)
+    event.record.assert_called_once_with(main_stream)
+    event.synchronize.assert_not_called()
+    assert output.get_output().sampled_token_ids == [[]]
+    event.synchronize.assert_called_once()
 
 
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):

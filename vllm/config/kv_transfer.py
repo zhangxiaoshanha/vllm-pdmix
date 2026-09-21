@@ -13,6 +13,27 @@ KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
 
 
+def dsv41_encoder_only_boundary_layer(hf_config: Any) -> int:
+    """Validate the supported V4.1 global-cache topology and return its cut."""
+    kv_sources = tuple(getattr(hf_config, "kv_source_layer_ids", ()) or ())
+    index_sources = tuple(getattr(hf_config, "index_source_layer_ids", ()) or ())
+    if (
+        getattr(hf_config, "num_hidden_layers", None) != 40
+        or not kv_sources
+        or max(kv_sources) != 20
+        or not set(kv_sources) <= set(index_sources)
+    ):
+        raise ValueError(
+            "dsv41_encoder_only_prefill requires the 40-layer V4.1-Flash "
+            "topology with complete Main-KV/Indexer-K sources through L20."
+        )
+    if 20 in (getattr(hf_config, "engram_layer_ids", ()) or ()):
+        raise ValueError(
+            "The dsv41_encoder_only_prefill boundary cannot be an Engram layer."
+        )
+    return 20
+
+
 def hisparse_host_pool_gib(
     kv_transfer_config: "KVTransferConfig | None",
 ) -> float | None:
@@ -119,13 +140,19 @@ class KVTransferConfig:
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
 
-    def compile_factors(self) -> CompileFactors:
-        """This config does not affect the compiled graph.
+    dsv41_encoder_only_prefill: bool = False
+    """DeepSeek-V4.1 encoder-only P/D handoff on MooncakeConnector.
 
-        If a field starts affecting it, return
-        `get_compile_factors(self, ignored_factors)` with every other field in
-        `ignored_factors`.
-        """
+    Both MooncakeConnector roles must enable this option. The producer
+    stops after publishing the final global Main-KV/Indexer-K source and
+    completes cache-only requests without sampling. The consumer transfers
+    only the model's global Main-KV/Indexer-K state and reconstructs local
+    SWA/draft state.
+    """
+
+    def compile_factors(self) -> CompileFactors:
+        if self.dsv41_encoder_only_prefill:
+            return {"dsv41_encoder_only_prefill": True, "kv_role": self.kv_role}
         return {}
 
     def __post_init__(self) -> None:

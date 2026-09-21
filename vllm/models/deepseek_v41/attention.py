@@ -880,6 +880,32 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # Small batches stay on the unfused path, which is faster there.
         return sp_reduce_scatter(self.wo_b(z))
 
+    def write_global_cache(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> None:
+        """Publish this source layer's Main KV and Indexer K without attention."""
+        compressor = self.compressor
+        indexer = self.indexer
+        if (
+            not self.is_kv_source
+            or compressor is None
+            or indexer is None
+            or not indexer.owns_k
+        ):
+            raise RuntimeError(
+                f"Layer {self.layer_id} is not a complete global-cache producer."
+            )
+
+        latent = compressor(compressor.fused_wkv_wgate(hidden_states), positions)
+        aux_stream = self.aux_stream_list[0] if self.aux_stream_list else None
+        maybe_execute_in_parallel(
+            lambda: indexer.insert_cache(latent, positions, self.indexer_rotary_emb),
+            lambda: compressor.insert_cache(latent, positions, self.rotary_emb),
+            self.ln_events[0],
+            self.ln_events[1],
+            aux_stream,
+        )
+
     def _alloc_attn_out(
         self, num_tokens: int, hidden_states: torch.Tensor
     ) -> "torch.Tensor | QuantizedActivation":
@@ -1712,6 +1738,17 @@ class DeepseekV4Indexer(nn.Module):
             self._produce_k(cache_latent, cache_positions, rotary_emb)
 
         return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
+
+    def insert_cache(
+        self,
+        latent: torch.Tensor | None,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+    ) -> None:
+        """Publish Indexer K without constructing query/scoring inputs."""
+        if not self.owns_k:
+            raise RuntimeError("Only a KV-source indexer can publish Indexer K.")
+        self._produce_k(latent, positions, rotary_emb)
 
     def _wq_b_proj(
         self,

@@ -8824,6 +8824,46 @@ def test_encoder_instance_finishes_request_once_prompt_is_consumed():
     assert request.num_output_tokens == 0
 
 
+@pytest.mark.skip_global_cleanup
+def test_dsv41_cache_only_prefill_finishes_without_sampling(tmp_path):
+    from transformers import OPTConfig
+
+    OPTConfig(max_position_embeddings=128).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=16,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        kv_role="kv_producer",
+    )
+    scheduler.is_dsv41_encoder_only_prefill = True
+    scheduler.connector.request_finished = Mock(return_value=(True, None))
+    (request,) = create_requests(num_requests=1, num_tokens=32, max_tokens=8)
+    request.kv_transfer_params = {
+        "do_remote_decode": True,
+        "cache_only": True,
+        "transfer_id": "xfer-test",
+    }
+    scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, make_empty_encoder_model_runner_output(first))
+    assert request.status == RequestStatus.RUNNING
+    scheduler.connector.request_finished.assert_not_called()
+
+    output = scheduler.schedule()
+    outputs = scheduler.update_from_output(
+        output,
+        make_empty_encoder_model_runner_output(output),
+    )[0].outputs
+
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 0
+    assert outputs[0].kv_transfer_params is None
+    assert request.request_id in scheduler.requests
+    scheduler.connector.request_finished.assert_called_once()
+
+
 @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
 def test_encoder_input_skipped_when_connector_already_has_the_item(ec_role: str):
     """Neither role re-encodes what the connector already holds.

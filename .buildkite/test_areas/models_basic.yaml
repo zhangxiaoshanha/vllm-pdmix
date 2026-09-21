@@ -616,6 +616,7 @@ steps:
   - tests/models/test_qwen3_5_slot.py
   - tests/models/test_beam_weight_mapping.py
   - tests/models/test_beam_numerics.py
+  - tests/models/test_deepseek_v41_encoder_only_prefill.py
   - tests/models/transformers/fusers/
   - tests/models/transformers/test_dynamic_rope.py
   - tests/model_executor/layers/test_activation.py
@@ -635,6 +636,7 @@ steps:
       models/test_vision.py
       models/test_adapters.py
       models/test_qwen3_5_mtp_config.py
+      models/test_deepseek_v41_encoder_only_prefill.py
       models/test_qwen3_5.py
       models/transformers/fusers/
       models/transformers/test_dynamic_rope.py
